@@ -86,6 +86,7 @@ function validState(overrides) {
 
 function fakeElement(id) {
   const attrs = {};
+  const listeners = {};
   return {
     id,
     innerHTML: '',
@@ -98,8 +99,9 @@ function fakeElement(id) {
     style: {},
     attrs,
     classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-    addEventListener() {},
+    addEventListener(name, fn) { listeners[name] = fn; },
     removeEventListener() {},
+    dispatch(name, event) { if (listeners[name]) listeners[name](event); },
     setAttribute(k, v) { attrs[k] = String(v); },
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
     removeAttribute(k) { delete attrs[k]; },
@@ -200,9 +202,11 @@ function speechHarness(options) {
 
 function fakeLeaflet() {
   let markerCount = 0;
+  const markerInstances = [];
   const map = {
     handlers: {},
-    setView() { return this; },
+    views: [],
+    setView(center, zoom) { this.views.push([center, zoom]); return this; },
     on(name, fn) { this.handlers[name] = fn; },
     remove() { this.removed = true; },
     removeLayer() {},
@@ -212,18 +216,36 @@ function fakeLeaflet() {
     map() { return map; },
     tileLayer() { return { on() {}, addTo() {} }; },
     divIcon(o) { return o; },
-    marker() {
+    marker(initial) {
       markerCount += 1;
+      let point = { lat: initial[0], lng: initial[1] };
+      const handlers = {};
       const m = {
         addTo() { return m; },
-        on() {},
-        setLatLng() {},
-        getLatLng() { return { lat: 0, lng: 0 }; }
+        on(name, fn) { handlers[name] = fn; },
+        setLatLng(value) { point = { lat: value[0], lng: value[1] }; return m; },
+        getLatLng() { return point; },
+        fire(name) { if (handlers[name]) handlers[name](); }
       };
+      markerInstances.push(m);
       return m;
     }
   };
-  return { L, map, markers() { return markerCount; } };
+  return { L, map, markers() { return markerCount; }, marker(index) { return markerInstances[index]; } };
+}
+
+function appMapHarness(geocode) {
+  const instances = [];
+  const api = Object.assign({}, CVMap, {
+    create(options) {
+      const fake = fakeLeaflet();
+      const instance = CVMap.create(Object.assign({}, options, { L: fake.L }));
+      instances.push({ fake, instance, options });
+      return instance;
+    },
+    geocode: geocode || CVMap.geocode
+  });
+  return { api, instances };
 }
 
 async function run() {
@@ -297,7 +319,7 @@ async function run() {
 
   await test('both required disclaimer sentences are exact', () => {
     assert.strictEqual(CV.simulation, 'Routing is simulated in this prototype. No government system has been contacted.');
-    assert.strictEqual(CV.privacy, "Voice typing uses your browser's speech service. CivicVoice does not save audio. Your complaints and profile are stored only in this browser, unencrypted. Clear them in Settings if the device is shared.");
+    assert.strictEqual(CV.privacy, "Voice typing uses your browser's speech service. CivicVoice does not save audio. Your complaints and profile are stored only in this browser, unencrypted. A place name may be sent to OpenStreetMap Nominatim to center the map. Clear local data in Settings if the device is shared.");
   });
 
   await test('all eighteen failure states have messages', () => {
@@ -702,10 +724,33 @@ async function run() {
     assert.strictEqual(CVMap.pin.clear(p), null);
   });
 
-  await test('the map never drops a pin on its own', () => {
+  await test('the map creates one marker, updates it, and reports manual dragging', () => {
+    const fake = fakeLeaflet();
+    const changed = [];
+    const instance = CVMap.create({
+      container: {},
+      L: fake.L,
+      lat: 17.4,
+      lng: 78.4,
+      onPin(lat, lng) { changed.push([lat, lng]); }
+    });
+    assert.ok(instance);
+    assert.strictEqual(fake.markers(), 1);
+    assert.strictEqual(instance.show(17.5, 78.5), true);
+    assert.strictEqual(instance.show(17.6, 78.6), true);
+    assert.strictEqual(fake.markers(), 1);
+    fake.marker(0).setLatLng([17.7, 78.7]);
+    fake.marker(0).fire('dragend');
+    assert.deepStrictEqual(changed, [[17.7, 78.7]]);
+    assert.deepStrictEqual(fake.marker(0).getLatLng(), { lat: 17.7, lng: 78.7 });
+    instance.destroy();
+  });
+
+  await test('focusing a map location recenters without adding a marker', () => {
     const fake = fakeLeaflet();
     const instance = CVMap.create({ container: {}, L: fake.L, lat: null, lng: null });
-    assert.ok(instance);
+    instance.focus(17.4, 78.4);
+    assert.deepStrictEqual(fake.map.views[fake.map.views.length - 1], [[17.4, 78.4], 16]);
     assert.strictEqual(fake.markers(), 0);
     instance.destroy();
   });
@@ -748,7 +793,23 @@ async function run() {
     assert.strictEqual(short.reason, 'invalid');
   });
 
-  await test('rendering Check never invokes geocoding', () => {
+  await test('geocoding discards null, zero and non-finite fallback coordinates', async () => {
+    const res = await CVMap.geocode('Some area', {
+      fetch: () => Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve([
+          { display_name: 'Null coordinates', lat: null, lon: '78.4' },
+          { display_name: 'Zero coordinates', lat: '0', lon: '0' },
+          { display_name: 'Invalid coordinates', lat: 'NaN', lon: '78.4' },
+          { display_name: 'Valid area', lat: '17.4', lon: '78.4' }
+        ])
+      })
+    });
+    assert.deepStrictEqual(res.results.map((result) => result.name), ['Valid area']);
+    assert.deepStrictEqual([res.results[0].lat, res.results[0].lng], [17.4, 78.4]);
+  });
+
+  await test('rendering a check view without an app never invokes geocoding', () => {
     let calls = 0;
     const original = globalThis.fetch;
     globalThis.fetch = () => { calls += 1; return Promise.reject(new Error('no')); };
@@ -758,6 +819,246 @@ async function run() {
     } finally {
       globalThis.fetch = original;
     }
+  });
+
+  await test('Check places and persists the complaint marker across rerenders and reloads', async () => {
+    const backing = storage();
+    CV.createStore({ storage: backing }).saveDraft({
+      transcript: 'There is a pothole near the bus stop in Kukatpally',
+      english: 'There is a pothole near the bus stop in Kukatpally.',
+      categoryId: 'roads',
+      urgency: 'high'
+    });
+    const queries = [];
+    const map = appMapHarness((query) => {
+      queries.push(query);
+      return Promise.resolve({ ok: true, results: [{ name: 'Kukatpally, Hyderabad', lat: 17.4, lng: 78.4 }] });
+    });
+    const doc = fakeDocument();
+    const win = fakeWindow({
+      location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' },
+      CVMap: map.api
+    });
+    assert.strictEqual(CV.boot({ window: win, document: doc, storage: backing }).ok, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepStrictEqual(queries, ['Kukatpally']);
+    assert.deepStrictEqual(CV.getState().pin, {
+      lat: 17.4, lng: 78.4, verified: false, source: 'complaint', label: 'Kukatpally, Hyderabad'
+    });
+    assert.strictEqual(map.instances[0].fake.markers(), 1);
+    assert.deepStrictEqual(JSON.parse(backing.getItem('cv.draft')).pin, CV.getState().pin);
+
+    const english = doc.getElementById('english');
+    english.value = 'There is a large pothole in Kukatpally.';
+    doc.getElementById('view').dispatch('input', { target: english });
+    assert.strictEqual(map.instances.length, 1, 'form input recreated the map');
+    assert.strictEqual(map.instances[0].fake.markers(), 1, 'form input removed the marker');
+
+    map.instances[0].fake.marker(0).setLatLng([17.5, 78.5]);
+    map.instances[0].fake.marker(0).fire('dragend');
+    assert.deepStrictEqual([CV.getState().pin.lat, CV.getState().pin.lng], [17.5, 78.5]);
+    assert.deepStrictEqual(JSON.parse(backing.getItem('cv.draft')).pin, CV.getState().pin);
+
+    const confirmation = doc.getElementById('pin-confirm');
+    confirmation.checked = true;
+    doc.getElementById('view').dispatch('change', { target: confirmation });
+    assert.strictEqual(CV.getState().pin.verified, true);
+
+    CV.render();
+    assert.strictEqual(map.instances[0].fake.map.removed, true);
+    assert.strictEqual(map.instances[1].fake.markers(), 1);
+    assert.deepStrictEqual([map.instances[1].options.lat, map.instances[1].options.lng], [17.5, 78.5]);
+
+    CV.boot({ window: win, document: doc, storage: backing });
+    assert.deepStrictEqual([CV.getState().pin.lat, CV.getState().pin.lng], [17.5, 78.5]);
+    assert.deepStrictEqual([map.instances[2].options.lat, map.instances[2].options.lng], [17.5, 78.5]);
+    assert.strictEqual(map.instances[2].fake.markers(), 1);
+  });
+
+  await test('late geocoding responses cannot replace a newer selected location', async () => {
+    const backing = storage();
+    CV.createStore({ storage: backing }).saveDraft({
+      transcript: 'There is a pothole in Kukatpally',
+      english: 'There is a pothole in Kukatpally.',
+      categoryId: 'roads',
+      urgency: 'high',
+      pin: { lat: 17.4, lng: 78.4, verified: true, source: 'map', label: 'Kukatpally' }
+    });
+    const requests = [];
+    const map = appMapHarness((query) => new Promise((resolve) => requests.push({ query, resolve })));
+    const doc = fakeDocument();
+    const win = fakeWindow({
+      location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' },
+      CVMap: map.api
+    });
+    CV.boot({ window: win, document: doc, storage: backing });
+    const input = doc.getElementById('placeQuery');
+    const search = { getAttribute(name) { return name === 'data-action' ? 'search' : null; } };
+    const startSearch = async (query) => {
+      input.value = query;
+      doc.getElementById('view').dispatch('click', { target: { closest() { return search; } } });
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    await startSearch('Old locality');
+    await startSearch('New locality');
+    assert.deepStrictEqual(requests.map((request) => request.query), ['Old locality', 'New locality']);
+    requests[1].resolve({ ok: true, results: [{ name: 'New locality, Hyderabad', lat: 17.6, lng: 78.6 }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(doc.getElementById('placeResults').innerHTML.includes('New locality, Hyderabad'));
+
+    const choice = {
+      getAttribute(name) { return name === 'data-action' ? 'pick-place' : name === 'data-index' ? '0' : null; }
+    };
+    doc.getElementById('view').dispatch('click', { target: { closest() { return choice; } } });
+    requests[0].resolve({ ok: true, results: [{ name: 'Old locality, Hyderabad', lat: 17.5, lng: 78.5 }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(CV.getState().pin.label, 'New locality, Hyderabad');
+    assert.deepStrictEqual([CV.getState().pin.lat, CV.getState().pin.lng], [17.6, 78.6]);
+  });
+
+  await test('spoken addresses, localities and landmarks are sent as location-only lookup queries', async () => {
+    const cases = [
+      ['The pothole is at 14 Main Road, Jubilee Hills, Hyderabad.', '14 Main Road, Jubilee Hills, Hyderabad'],
+      ['A pothole has opened in Kukatpally.', 'Kukatpally'],
+      ['The drain is blocked near Charminar, Hyderabad.', 'Charminar, Hyderabad']
+    ];
+    for (const [english, expected] of cases) {
+      const backing = storage();
+      CV.createStore({ storage: backing }).saveDraft({
+        transcript: english,
+        english,
+        categoryId: 'roads',
+        urgency: 'high'
+      });
+      const queries = [];
+      const map = appMapHarness((query) => {
+        queries.push(query);
+        return Promise.resolve({ ok: false, reason: 'empty', results: [] });
+      });
+      const doc = fakeDocument();
+      const win = fakeWindow({
+        location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' },
+        CVMap: map.api
+      });
+      CV.boot({ window: win, document: doc, storage: backing });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepStrictEqual(queries, [expected]);
+    }
+  });
+
+  await test('ambiguous matches wait for the user to select the incident location', async () => {
+    const backing = storage();
+    CV.createStore({ storage: backing }).saveDraft({
+      transcript: 'There is a pothole near Central Park',
+      english: 'There is a pothole near Central Park.',
+      categoryId: 'roads',
+      urgency: 'high'
+    });
+    const map = appMapHarness(() => Promise.resolve({
+      ok: true,
+      results: [
+        { name: 'Central Park, Hyderabad', lat: 17.4, lng: 78.4 },
+        { name: 'Central Park, Bengaluru', lat: 12.9, lng: 77.6 }
+      ]
+    }));
+    const doc = fakeDocument();
+    const win = fakeWindow({
+      location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' },
+      CVMap: map.api
+    });
+    CV.boot({ window: win, document: doc, storage: backing });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.strictEqual(CV.getState().pin, null);
+    assert.strictEqual(map.instances[0].fake.markers(), 0);
+    assert.ok(doc.getElementById('placeResults').innerHTML.includes('Several places match'));
+    assert.ok(doc.getElementById('placeResults').innerHTML.includes('Central Park, Bengaluru'));
+
+    const choice = {
+      getAttribute(name) { return name === 'data-action' ? 'pick-place' : name === 'data-index' ? '1' : null; }
+    };
+    doc.getElementById('view').dispatch('click', { target: { closest() { return choice; } } });
+    assert.deepStrictEqual([CV.getState().pin.lat, CV.getState().pin.lng], [12.9, 77.6]);
+    assert.strictEqual(CV.getState().pin.label, 'Central Park, Bengaluru');
+    assert.strictEqual(map.instances[0].fake.markers(), 1);
+  });
+
+  await test('a failed newer lookup preserves the last confirmed marker', async () => {
+    const backing = storage();
+    CV.createStore({ storage: backing }).saveDraft({
+      transcript: 'Pothole near Kukatpally',
+      english: 'There is a pothole near Kukatpally.',
+      categoryId: 'roads',
+      urgency: 'high',
+      pin: { lat: 17.4, lng: 78.4, verified: true, source: 'map', label: 'Kukatpally, Hyderabad' }
+    });
+    const map = appMapHarness(() => Promise.resolve({ ok: false, reason: 'network', results: [] }));
+    const doc = fakeDocument();
+    const win = fakeWindow({
+      location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' },
+      CVMap: map.api
+    });
+    CV.boot({ window: win, document: doc, storage: backing });
+    const input = doc.getElementById('placeQuery');
+    input.value = 'New place name';
+    const search = { getAttribute(name) { return name === 'data-action' ? 'search' : null; } };
+    doc.getElementById('view').dispatch('click', { target: { closest() { return search; } } });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepStrictEqual([CV.getState().pin.lat, CV.getState().pin.lng], [17.4, 78.4]);
+    assert.strictEqual(CV.getState().pin.verified, true);
+    assert.strictEqual(map.instances[0].fake.markers(), 1);
+    assert.ok(doc.getElementById('placeResults').innerHTML.includes('Your current pin was kept'));
+  });
+
+  await test('editing complaint text updates automatic routing but preserves a manual category', () => {
+    const backing = storage();
+    CV.createStore({ storage: backing }).saveDraft({
+      transcript: 'There is a pothole near Kukatpally',
+      english: 'There is a pothole near Kukatpally.',
+      categoryId: 'roads',
+      urgency: 'high'
+    });
+    const doc = fakeDocument();
+    const win = fakeWindow({ location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' } });
+    assert.strictEqual(CV.boot({ window: win, document: doc, storage: backing }).ok, true);
+
+    const english = doc.getElementById('english');
+    english.value = 'A drain is blocked and sewage is overflowing near Kukatpally.';
+    doc.getElementById('view').dispatch('input', { target: english });
+    assert.ok(doc.getElementById('routing').innerHTML.includes('Drainage &amp; Sewerage'));
+    assert.strictEqual(doc.getElementById('category').value, 'drainage');
+
+    const category = doc.getElementById('category');
+    category.value = 'pollution';
+    doc.getElementById('view').dispatch('change', { target: category });
+    english.value = 'A drain is blocked near Kukatpally.';
+    doc.getElementById('view').dispatch('input', { target: english });
+    assert.ok(doc.getElementById('routing').innerHTML.includes('Pollution Control Board'));
+  });
+
+  await test('successful submission clears the complaint draft and input state', () => {
+    const backing = storage();
+    CV.createStore({ storage: backing }).saveDraft({
+      transcript: 'There is a pothole near Kukatpally',
+      english: 'There is a pothole near Kukatpally.',
+      categoryId: 'roads',
+      urgency: 'high'
+    });
+    const doc = fakeDocument();
+    const win = fakeWindow({ location: { hash: '#/check', protocol: 'https:', hostname: 'localhost' } });
+    assert.strictEqual(CV.boot({ window: win, document: doc, storage: backing }).ok, true);
+    const submit = {
+      disabled: false,
+      textContent: '',
+      getAttribute(name) { return name === 'data-action' ? 'submit' : null; }
+    };
+    doc.getElementById('view').dispatch('click', {
+      target: { closest() { return submit; } }
+    });
+    assert.strictEqual(CV.getState().transcript, '');
+    assert.strictEqual(CV.getState().english, '');
+    assert.strictEqual(backing.getItem('cv.draft'), null);
+    assert.strictEqual(CV.createStore({ storage: backing }).getComplaintCount(), 1);
   });
 
   await test('user and Nominatim text is escaped', () => {
@@ -930,7 +1231,7 @@ async function run() {
     assert.ok(html.includes('Your original words'), 'transcript is not labelled');
   });
 
-  await test('an unconfirmed pin is never saved in the draft', () => {
+  await test('valid unconfirmed pin coordinates survive draft storage and reload', () => {
     const backing = storage();
     // A draft left behind by the older build may still hold an unverified pin.
     const seed = CV.createStore({ storage: backing });
@@ -943,10 +1244,11 @@ async function run() {
     const win = fakeWindow();
     const booted = CV.boot({ window: win, document: doc, storage: backing });
     assert.strictEqual(booted.ok, true);
-    assert.strictEqual(CV.getState().pin, null, 'unverified pin was restored');
+    assert.strictEqual(CV.getState().pin.lat, 17.494793, 'unverified pin was not restored');
     CV.saveDraft();
     const stored = JSON.parse(backing.getItem('cv.draft'));
-    assert.strictEqual(stored.pin, null, 'unverified pin was written back');
+    assert.strictEqual(stored.pin.verified, false, 'unverified pin confirmation state was lost');
+    assert.strictEqual(stored.pin.lat, 17.494793, 'unverified pin was not written back');
   });
 
   await test('the simulated portal is clearly labelled and read-only', () => {

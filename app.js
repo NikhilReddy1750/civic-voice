@@ -147,10 +147,13 @@
     F15: 'No matching place was found in India. Try a landmark, or type the location above.',
     F16: 'That point is outside India. Choose a location inside India.',
     F17: 'Your complaint could not be saved in this browser. Please try again.',
-    F18: 'This browser is blocking local storage, so drafts cannot be saved. You can still submit during this session.'
+    F18: 'This browser is blocking local storage, so drafts cannot be saved. You can still submit during this session.',
+    F19: 'Gemini translation was unavailable. Your original words are kept. Please edit the English complaint yourself.',
+    F20: 'Add a Gemini API key in Settings to translate your words into English automatically.',
+    F21: 'Translating your words with Gemini…'
   };
 
-  var PRIVACY = "Voice typing uses your browser's speech service. CivicVoice does not save audio. Your complaints and profile are stored only in this browser, unencrypted. Clear them in Settings if the device is shared.";
+  var PRIVACY = "Voice typing uses your browser's speech service. CivicVoice does not save audio. Your complaints and profile are stored only in this browser, unencrypted. A place name may be sent to OpenStreetMap Nominatim to center the map. Clear local data in Settings if the device is shared.";
   var SIMULATION = 'Routing is simulated in this prototype. No government system has been contacted.';
 
   var KEYS = {
@@ -159,8 +162,12 @@
     counter: 'cv.refcounter',
     profile: 'cv.profile',
     settings: 'cv.settings',
+    gemini: 'cv.gemini',
     last: 'cv.last'
   };
+
+  var GEMINI_MODEL = 'gemini-2.5-flash';
+  var CODE_MIX = /\b(hai|hain|he|ka|ki|ke|kya|nahi|nahi|me|mein|se|pe|par|gadha|gaddha|kachra|pani|batti|sadak|road|wala|wali|chal|raha|rahi|kar|kare|karne|chalana|bhej|bhejna)\b/i;
 
   var NON_LATIN = /[\u0600-\u06FF\u0750-\u077F\u0900-\u097F\u0980-\u09FF\u0A00-\u0A7F\u0A80-\u0AFF\u0B00-\u0B7F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F]/;
 
@@ -242,6 +249,17 @@
 
   function containsNonLatin(text) {
     return NON_LATIN.test(String(text || ''));
+  }
+
+  /* Catches Hindi spoken/typed in Latin script, e.g. "mere road me pothole hai". */
+  function looksHindiRomanized(text) {
+    return CODE_MIX.test(String(text || ''));
+  }
+
+  function geminiLib() {
+    if (env.win && env.win.CVGemini) return env.win.CVGemini;
+    if (typeof globalThis !== 'undefined' && globalThis.CVGemini) return globalThis.CVGemini;
+    return null;
   }
 
   function englishCheck(text) {
@@ -335,6 +353,15 @@
       else other = word;
     }
     return named || other;
+  }
+
+  function complaintLocationQuery(text) {
+    var matches = String(text || '').match(/\b(?:in|at|near|behind|beside|opposite|outside|inside)\s+(?:the\s+)?[^.;!?]+?(?=\s+\b(?:in|at|near|behind|beside|opposite|outside|inside)\b|[.;!?]|$)/gi);
+    if (!matches || !matches.length) return '';
+    return matches[matches.length - 1]
+      .replace(/^(?:in|at|near|behind|beside|opposite|outside|inside)\s+(?:the\s+)?/i, '')
+      .replace(/\b(?:which|that|because|so|is|was|are|were|has|have|had|needs?)\b.*$/i, '')
+      .trim();
   }
 
   function findProblem(text) {
@@ -684,6 +711,16 @@
       return writeJSON(KEYS.settings, next);
     }
 
+    function getGemini() {
+      var g = readJSON(KEYS.gemini, null);
+      return g && typeof g === 'object' ? g : {};
+    }
+
+    function saveGemini(patch) {
+      var next = Object.assign(getGemini(), patch || {});
+      return writeJSON(KEYS.gemini, next);
+    }
+
     function getCounter() {
       var c = readJSON(KEYS.counter, null);
       if (c && typeof c === 'object' && Number.isInteger(c.n) && Number.isInteger(c.year)) return c;
@@ -771,13 +808,13 @@
     }
 
     function clearAll() {
-      [KEYS.draft, KEYS.complaints, KEYS.counter, KEYS.profile, KEYS.settings, KEYS.last].forEach(remove);
+      [KEYS.draft, KEYS.complaints, KEYS.counter, KEYS.profile, KEYS.settings, KEYS.gemini, KEYS.last].forEach(remove);
       return { ok: true };
     }
 
     function sizeBytes() {
       var total = 0;
-      [KEYS.complaints, KEYS.draft, KEYS.counter, KEYS.profile, KEYS.settings].forEach(function (k) {
+      [KEYS.complaints, KEYS.draft, KEYS.counter, KEYS.profile, KEYS.settings, KEYS.gemini].forEach(function (k) {
         var raw = readRaw(k);
         if (raw) total += raw.length;
       });
@@ -797,6 +834,8 @@
       saveProfile: saveProfile,
       getSettings: getSettings,
       saveSettings: saveSettings,
+      getGemini: getGemini,
+      saveGemini: saveGemini,
       nextReference: nextReference,
       createComplaint: createComplaint,
       clearAll: clearAll,
@@ -1463,6 +1502,7 @@
       categoryStatus: 'none',
       categoryCandidate: null,
       categoryScore: 0,
+      categoryManuallySelected: false,
       urgency: '',
       urgencySuggestion: {
         level: 'medium',
@@ -1472,6 +1512,7 @@
       typedLocation: '',
       pin: null,
       mapMessage: '',
+      placeResults: [],
       englishNonLatin: false,
       voice: { status: 'idle', interim: '', final: '', message: '', code: null, listening: false },
       draft: null,
@@ -1487,7 +1528,14 @@
       complaint: null,
       duplicate: false,
       analyzing: false,
-      expansion: null
+      expansion: null,
+      geminiKey: '',
+      geminiModel: GEMINI_MODEL,
+      hasGeminiKey: false,
+      geminiEnabled: false,
+      geminiTranslated: false,
+      translating: false,
+      translationMessage: ''
     };
     if (patch) Object.keys(patch).forEach(function (k) { base[k] = patch[k]; });
     return base;
@@ -1539,7 +1587,16 @@
     var n = state.complaintCount;
     return '<section class="card" id="settings" aria-labelledby="settingsTitle">' +
       '<div class="spread"><h2 class="h3" id="settingsTitle">Settings</h2><span class="tag tag--warm">Local only</span></div>' +
-      '<p class="muted">' + n + ' complaint' + (n === 1 ? '' : 's') + ' stored in this browser. Nothing is uploaded.</p>' +
+      '<p class="muted">' + n + ' complaint' + (n === 1 ? '' : 's') + ' stored in this browser. ' +
+      (state.hasGeminiKey ? 'Your words are sent to Google Gemini to make the English draft.' : 'Nothing is uploaded.') + '</p>' +
+      '<div class="gemini-field">' +
+      '<label class="field-label" for="gemini-key">Gemini API key (local prototype)</label>' +
+      '<input id="gemini-key" class="input" type="password" data-input="gemini-key" autocomplete="off" ' +
+      'placeholder="' + (state.hasGeminiKey ? 'Saved — paste to replace' : 'Paste your Gemini API key') + '" />' +
+      '<p class="hint">' + (state.hasGeminiKey ? 'Key saved in this browser. ' : '') +
+      'Used only to translate your words into English. For production, use a server proxy so the key is never in the page.</p>' +
+      (state.hasGeminiKey ? '<button type="button" class="btn btn--quiet btn--sm" data-action="remove-gemini-key">Remove key</button>' : '') +
+      '</div>' +
       '<div class="settings-actions">' +
       '<button type="button" class="btn btn--ghost btn--sm" data-action="toggle-read" aria-pressed="' + (state.readAloud ? 'true' : 'false') + '">Read references aloud: ' + (state.readAloud ? 'On' : 'Off') + '</button>' +
       '<button type="button" class="btn btn--quiet btn--sm btn--danger" data-action="clear-data">Clear local data</button>' +
@@ -1619,7 +1676,10 @@
     var a = state.analysis;
     if (!a) return '';
     if (index === 0) return a.words + ' word' + (a.words === 1 ? '' : 's') + ' captured.';
-    if (index === 1) return a.nonLatin ? 'Non-English text found. You will write the English complaint yourself.' : 'English draft prepared from your words.';
+    if (index === 1) {
+      if (state.translationMessage) return state.translationMessage;
+      return a.nonLatin ? 'Non-English text found. You will write the English complaint yourself.' : 'English draft prepared from your words.';
+    }
     if (index === 2) {
       if (a.category.status === 'ok') {
         var cat = categoryById(a.category.categoryId);
@@ -1649,11 +1709,13 @@
       '<div class="view-top"><button type="button" class="back" data-action="home">← Home</button><span class="tag tag--warm">Local analysis</span></div>' +
       '<header class="screen-head screen-head--tight">' +
       '<h1 class="display display--sm">Preparing your complaint</h1>' +
-      '<p class="lede">Everything here runs in this browser. Nothing is uploaded.</p>' +
+      '<p class="lede">' + (state.geminiTranslated
+        ? 'Your words were sent to Gemini to make an English draft. The rest runs in this browser.'
+        : 'Everything here runs in this browser. Nothing is uploaded.') + '</p>' +
       '</header>' +
       '<ul class="checklist" aria-label="Local analysis checklist">' + items + '</ul>' +
-      '<p class="hint" role="status" aria-live="polite">' + esc(steps[Math.min(current, steps.length - 1)]) + '…</p>' +
-      '<button type="button" class="btn btn--quiet" data-action="continue-check">Continue now</button>' +
+      '<p class="hint" role="status" aria-live="polite">' + esc(state.translating ? MESSAGES.F21 : steps[Math.min(current, steps.length - 1)] + '…') + '</p>' +
+      '<button type="button" class="btn btn--quiet" data-action="continue-check"' + (state.translating ? ' disabled' : '') + '>Continue now</button>' +
       '<p class="privacy">' + PRIVACY + '</p>' +
       '</section>';
   }
@@ -1733,9 +1795,10 @@
       body = '<p class="pin-state" id="pinState">Verified location from your device.</p>';
     } else {
       body = '<label class="pin-confirm"><input type="checkbox" id="pin-confirm" data-change="pin-confirm"' + (state.pin.verified ? ' checked' : '') + '> <span>I confirm this pin is the correct location</span></label>' +
-        '<p class="pin-state" id="pinState">' + (state.pin.verified ? 'Verified location pin.' : 'Pin not confirmed — it will not be saved.') + '</p>';
+        '<p class="pin-state" id="pinState">' + (state.pin.verified ? 'Verified location pin. It will be included with the complaint.' : 'Pin saved in this draft; confirm it before including it with the complaint.') + '</p>';
     }
     return '<div id="pinPanel" class="pin-panel">' + body +
+      (state.pin.label ? '<p class="pin-state">' + esc(state.pin.label) + '</p>' : '') +
       '<p class="hint mono">' + formatCoord(state.pin.lat) + ', ' + formatCoord(state.pin.lng) + '</p>' +
       '</div>';
   }
@@ -1808,7 +1871,7 @@
       '<div class="map-actions">' +
       '<button type="button" class="btn btn--quiet btn--sm" data-action="locate">Use my location</button>' +
       '<button type="button" class="btn btn--quiet btn--sm" data-action="pin-remove"' + (state.pin ? '' : ' hidden') + '>Remove pin</button>' +
-      '<span class="hint">OpenStreetMap · not auto-pinned</span>' +
+      '<span class="hint">OpenStreetMap · confirm the incident pin</span>' +
       '</div>' +
       '<div id="mapNotice">' + (state.mapMessage ? '<p class="banner banner--warn" role="alert">' + esc(state.mapMessage) + '</p>' : '') + '</div>' +
       pinPanel(state) +
@@ -1982,6 +2045,7 @@
   var orbArt = null;
   var appState = makeState();
   var activeMap = null;
+  var locationLookupId = 0;
   var prepTimers = [];
   var saveTimer = null;
   var suppressVoice = false;
@@ -2052,12 +2116,13 @@
       transcript: appState.transcript,
       english: appState.english,
       categoryId: appState.categoryId,
+      categoryManuallySelected: appState.categoryManuallySelected,
       categoryStatus: appState.categoryStatus,
       categoryCandidate: appState.categoryCandidate,
       urgency: appState.urgency,
       urgencySuggestion: appState.urgencySuggestion,
       typedLocation: appState.typedLocation,
-      pin: appState.pin && appState.pin.verified ? appState.pin : null,
+      pin: validPin(appState.pin),
       idempotencyKey: appState.idempotencyKey,
       stage: path() === '/check' ? 'check' : path() === '/listen' ? 'listen' : 'home'
     });
@@ -2065,6 +2130,19 @@
       appState.storageBlocked = true;
       announce(MESSAGES.F18);
     }
+  }
+
+  function validPin(value) {
+    if (!value) return null;
+    var lib = mapLib();
+    if (!lib || !lib.pin || typeof lib.pin.place !== 'function') return null;
+    var placed = lib.pin.place(null, value.lat, value.lng);
+    if (!placed.ok) return null;
+    var restored = value.verified === true ? lib.pin.confirm(placed.pin) : placed.pin;
+    if (!restored) return null;
+    restored.source = String(value.source || '');
+    restored.label = String(value.label || '');
+    return restored;
   }
 
   function hydrateDraft() {
@@ -2076,12 +2154,13 @@
       appState.transcript = draft.transcript || '';
       appState.english = draft.english || '';
       appState.categoryId = draft.categoryId || '';
+      appState.categoryManuallySelected = !!draft.categoryManuallySelected;
       appState.categoryStatus = draft.categoryStatus || 'none';
       appState.categoryCandidate = draft.categoryCandidate || null;
       appState.urgency = draft.urgency || '';
       appState.urgencySuggestion = draft.urgencySuggestion || appState.urgencySuggestion;
       appState.typedLocation = draft.typedLocation || '';
-      appState.pin = draft.pin && draft.pin.verified && isFinite(draft.pin.lat) && isFinite(draft.pin.lng) ? draft.pin : null;
+      appState.pin = validPin(draft.pin);
       appState.idempotencyKey = draft.idempotencyKey || '';
       appState.englishNonLatin = containsNonLatin(appState.transcript);
     }
@@ -2090,20 +2169,44 @@
   function hydrateStoreExtras() {
     var profile = store.getProfile();
     if (profile && profile.lang) appState.lang = profile.lang;
+    else if (env.win && env.win.navigator) {
+      var nav = env.win.navigator.language || env.win.navigator.userLanguage || '';
+      if (/^hi\b/i.test(String(nav))) appState.lang = 'hi-IN';
+    }
     var settings = store.getSettings();
     appState.readAloud = settings.readAloud !== false;
     appState.complaintCount = store.getComplaintCount();
     appState.storageBlocked = !store.persistent;
+
+    var gemini = store.getGemini() || {};
+    var globalKey = '';
+    var globalModel = '';
+    if (env.win) {
+      globalKey = env.win.CV_GEMINI_API_KEY || '';
+      globalModel = env.win.CV_GEMINI_MODEL || '';
+    }
+    appState.geminiKey = String(gemini.apiKey || globalKey || '').trim();
+    appState.geminiModel = String(gemini.model || globalModel || GEMINI_MODEL).trim() || GEMINI_MODEL;
+    appState.hasGeminiKey = !!appState.geminiKey;
+    appState.geminiEnabled = !!appState.geminiKey && !!geminiLib();
   }
 
   function resetComplaintState(keepLang) {
     var lang = keepLang ? appState.lang : 'en-IN';
     var readAloud = appState.readAloud;
+    var geminiKey = appState.geminiKey;
+    var geminiModel = appState.geminiModel;
+    var hasGeminiKey = appState.hasGeminiKey;
+    var geminiEnabled = appState.geminiEnabled;
     appState = makeState({
       lang: lang,
       readAloud: readAloud,
       complaintCount: store ? store.getComplaintCount() : 0,
-      draft: store ? store.getDraft() : null
+      draft: store ? store.getDraft() : null,
+      geminiKey: geminiKey,
+      geminiModel: geminiModel,
+      hasGeminiKey: hasGeminiKey,
+      geminiEnabled: geminiEnabled
     });
     appState.needsResume = draftHasContent(appState.draft);
   }
@@ -2118,7 +2221,7 @@
       transcript: transcript,
       english: english,
       answers: appState.answers || null,
-      translator: false
+      translator: !!appState.geminiTranslated
     });
     appState.expansion = res;
     if (untouched && res.english) appState.english = res.english;
@@ -2126,18 +2229,29 @@
   }
 
   function computeAnalysis() {
-    var a = analyse(appState.transcript, appState.lang);
+    var analysisText = String(appState.english || '').trim() || appState.transcript;
+    var a = analyse(analysisText, appState.lang);
     appState.analysis = a;
-    appState.englishNonLatin = a.nonLatin;
+    appState.englishNonLatin = containsNonLatin(appState.transcript);
     if (!appState.english.trim() && a.englishDraft) appState.english = a.englishDraft;
     applyExpansion();
-    if (!appState.categoryId) {
+    if (!appState.categoryManuallySelected) {
       appState.categoryStatus = a.category.status;
       appState.categoryCandidate = a.category.candidateId;
-      if (a.category.status === 'ok') appState.categoryId = a.category.categoryId;
+      appState.categoryScore = a.category.score;
+      appState.categoryId = a.category.status === 'ok' ? a.category.categoryId : '';
     }
     appState.urgencySuggestion = a.urgency;
     return a;
+  }
+
+  function updateCategoryFromText() {
+    if (appState.categoryManuallySelected) return;
+    var category = categorise(String(appState.english || '').trim() || appState.transcript);
+    appState.categoryStatus = category.status;
+    appState.categoryCandidate = category.candidateId;
+    appState.categoryScore = category.score;
+    appState.categoryId = category.status === 'ok' ? category.categoryId : '';
   }
 
   function ensureKey() {
@@ -2176,6 +2290,7 @@
   }
 
   function destroyMap() {
+    locationLookupId += 1;
     if (activeMap) {
       try { activeMap.destroy(); } catch (e) { /* ignore */ }
       activeMap = null;
@@ -2193,37 +2308,91 @@
       paintMapNotice();
       return;
     }
+    var instance = null;
     try {
-      activeMap = lib.create({
+      instance = lib.create({
         container: container,
         lat: appState.pin ? appState.pin.lat : null,
         lng: appState.pin ? appState.pin.lng : null,
         onPin: function (lat, lng) {
+          if (instance && activeMap !== instance) return;
           var result = lib.pin.place(appState.pin, lat, lng);
           if (!result.ok) {
             appState.mapMessage = MESSAGES.F16;
           } else {
-            appState.pin = result.pin;
+            appState.pin = Object.assign({}, result.pin, {
+              source: 'map',
+              label: 'Manually adjusted map location'
+            });
             appState.mapMessage = '';
           }
-          saveDraftSoon();
+          locationLookupId += 1;
+          appState.placeResults = [];
+          var resultsBox = env.doc.getElementById('placeResults');
+          if (resultsBox) resultsBox.innerHTML = '';
+          saveDraftNow();
           paintLocation();
         },
         onFail: function () {
+          if (instance && activeMap !== instance) return;
           appState.mapMessage = MESSAGES.F10;
           paintMapNotice();
         }
       });
     } catch (e) {
-      activeMap = null;
+      instance = null;
       appState.mapMessage = MESSAGES.F10;
       paintMapNotice();
       return;
     }
+    activeMap = instance;
     if (!activeMap) {
       appState.mapMessage = MESSAGES.F10;
       paintMapNotice();
+      return;
     }
+    focusComplaintLocation(lib, activeMap);
+  }
+
+  function focusComplaintLocation(lib, mapInstance) {
+    if (appState.pin) return;
+    var query = String(appState.typedLocation || '').trim() ||
+      complaintLocationQuery(appState.english || appState.transcript);
+    if (!query || !lib || typeof lib.geocode !== 'function') {
+      appState.mapMessage = MESSAGES.F15;
+      paintLocation();
+      var missingBox = env.doc.getElementById('placeResults');
+      if (missingBox) missingBox.innerHTML = '<p class="hint" role="status">' + esc(MESSAGES.F15) + ' Search for a nearby landmark or move the map pin.</p>';
+      return;
+    }
+    var requestId = ++locationLookupId;
+    var box = env.doc.getElementById('placeResults');
+    if (box) box.innerHTML = '<p class="hint" role="status">Identifying the incident location…</p>';
+    var fetcher = env.win && typeof env.win.fetch === 'function' ? env.win.fetch.bind(env.win) : undefined;
+    Promise.resolve()
+      .then(function () { return lib.geocode(query, { fetch: fetcher }); })
+      .then(function (res) {
+        if (requestId !== locationLookupId || activeMap !== mapInstance) return;
+        if (!res || !res.ok || !res.results || !res.results.length) {
+          appState.mapMessage = res && res.reason === 'empty' ? MESSAGES.F15 : MESSAGES.F10;
+          paintLocation();
+          if (box) box.innerHTML = '<p class="hint" role="status">' + esc(appState.mapMessage) + ' Search for a nearby landmark or move the map pin.</p>';
+          return;
+        }
+        appState.mapMessage = '';
+        if (res.results.length === 1) {
+          placePinResult(res.results[0], 'complaint');
+          return;
+        }
+        appState.placeResults = res.results;
+        renderPlaceResults(res.results, 'Several places match. Choose the incident location to place the marker.');
+      })
+      .catch(function () {
+        if (requestId !== locationLookupId || activeMap !== mapInstance) return;
+        appState.mapMessage = MESSAGES.F10;
+        paintLocation();
+        if (box) box.innerHTML = '<p class="hint" role="status">' + esc(MESSAGES.F10) + '</p>';
+      });
   }
 
   function paintMapNotice() {
@@ -2248,18 +2417,41 @@
     paintPinPanel();
   }
 
-  function placePinResult(result) {
+  function renderPlaceResults(results, message) {
+    var box = env.doc.getElementById('placeResults');
+    if (!box) return;
+    box.innerHTML = '<ul class="place-list">' + results.map(function (r, i) {
+      return '<li><button type="button" class="place-result" data-action="pick-place" data-index="' + i + '">' +
+        esc(r.name || 'Unnamed location') + '</button></li>';
+    }).join('') + '</ul><p class="hint">' + esc(message) + '</p>';
+  }
+
+  function placePinResult(result, source) {
     var lib = mapLib();
     if (!lib) return;
-    if (!result.ok) {
+    var placed = result && lib.pin.place(appState.pin, result.lat, result.lng);
+    if (!placed || !placed.ok) {
       appState.mapMessage = MESSAGES.F16;
       paintLocation();
       return;
     }
-    appState.pin = result.pin;
+    var markerShown = activeMap && typeof activeMap.show === 'function' &&
+      activeMap.show(placed.pin.lat, placed.pin.lng);
+    if (!markerShown) {
+      appState.mapMessage = MESSAGES.F10;
+      paintLocation();
+      return;
+    }
+    appState.pin = Object.assign({}, placed.pin, {
+      source: source || 'search',
+      label: String(result.name || 'Selected incident location')
+    });
     appState.mapMessage = '';
-    if (activeMap && typeof activeMap.show === 'function') activeMap.show(result.pin.lat, result.pin.lng);
-    saveDraftSoon();
+    appState.placeResults = [];
+    locationLookupId += 1;
+    var box = env.doc.getElementById('placeResults');
+    if (box) box.innerHTML = '<p class="hint" role="status">Selected: ' + esc(appState.pin.label) + '</p>';
+    saveDraftNow();
     paintLocation();
   }
 
@@ -2273,28 +2465,36 @@
       return;
     }
     var q = input ? String(input.value || '').trim() : '';
+    var requestId = ++locationLookupId;
+    appState.placeResults = [];
     if (box) box.innerHTML = '<p class="hint">Searching…</p>';
     if (q.length < 3) {
       if (box) box.innerHTML = '<p class="hint">Type at least three letters, then search.</p>';
       return;
     }
     var fetcher = env.win && typeof env.win.fetch === 'function' ? env.win.fetch.bind(env.win) : undefined;
-    Promise.resolve(lib.geocode(q, { fetch: fetcher })).then(function (res) {
+    Promise.resolve().then(function () { return lib.geocode(q, { fetch: fetcher }); }).then(function (res) {
+      if (requestId !== locationLookupId || activeMap === null) return;
       if (!res || !res.ok) {
         appState.mapMessage = res && res.reason === 'empty' ? MESSAGES.F15 : MESSAGES.F10;
         paintLocation();
-        if (box) box.innerHTML = '<p class="hint">No place to show. You can still type the location.</p>';
+        if (box) box.innerHTML = '<p class="hint" role="status">' + esc(appState.mapMessage) + ' Your current pin was kept.</p>';
         return;
       }
       appState.placeResults = res.results || [];
-      if (!box) return;
-      box.innerHTML = '<ul class="place-list">' + appState.placeResults.map(function (r, i) {
-        return '<li><button type="button" class="place-result" data-action="pick-place" data-index="' + i + '">' + esc(r.name) + '</button></li>';
-      }).join('') + '</ul>' + (appState.placeResults.length ? '<p class="hint">Choose a result to move the pin near it.</p>' : '<p class="hint">No matching place found.</p>');
+      if (!appState.placeResults.length) {
+        appState.mapMessage = MESSAGES.F15;
+        paintLocation();
+        if (box) box.innerHTML = '<p class="hint" role="status">' + esc(MESSAGES.F15) + ' Your current pin was kept.</p>';
+        return;
+      }
+      appState.mapMessage = '';
+      renderPlaceResults(appState.placeResults, 'Choose the matching address to move the marker. Your current pin stays until you choose.');
     }).catch(function () {
+      if (requestId !== locationLookupId || activeMap === null) return;
       appState.mapMessage = MESSAGES.F10;
       paintLocation();
-      if (box) box.innerHTML = '<p class="hint">Search failed. You can still type the location.</p>';
+      if (box) box.innerHTML = '<p class="hint" role="status">' + esc(MESSAGES.F10) + ' Your current pin was kept.</p>';
     });
   }
 
@@ -2305,22 +2505,33 @@
       paintLocation();
       return;
     }
+    var requestId = ++locationLookupId;
+    var mapInstance = activeMap;
     nav.geolocation.getCurrentPosition(function (pos) {
+      if (requestId !== locationLookupId || activeMap !== mapInstance) return;
       var lib = mapLib();
-      if (!lib) return;
+      if (!lib || !activeMap) return;
       var placed = lib.pin.place(null, pos.coords.latitude, pos.coords.longitude);
       if (!placed.ok) {
         appState.mapMessage = placed.reason === 'outside' ? MESSAGES.F16 : MESSAGES.F10;
         paintLocation();
         return;
       }
-      appState.pin = Object.assign({}, placed.pin, { source: 'gps' });
+      if (typeof activeMap.show !== 'function' || !activeMap.show(placed.pin.lat, placed.pin.lng)) {
+        appState.mapMessage = MESSAGES.F10;
+        paintLocation();
+        return;
+      }
+      appState.pin = Object.assign({}, placed.pin, {
+        source: 'gps',
+        label: 'Device location (selected by you)'
+      });
       appState.mapMessage = '';
-      if (activeMap && typeof activeMap.show === 'function') activeMap.show(appState.pin.lat, appState.pin.lng);
-      saveDraftSoon();
+      saveDraftNow();
       paintLocation();
       announce('Is this the right place?');
     }, function () {
+      if (requestId !== locationLookupId || activeMap !== mapInstance) return;
       appState.mapMessage = 'We could not read your location. Tap the map instead.';
       paintLocation();
       var typed = env.doc.getElementById('typed-location');
@@ -2366,6 +2577,8 @@
 
   function refreshCategory() {
     var cat = categoryById(appState.categoryId);
+    var select = env.doc.getElementById('category');
+    if (select && select.value !== appState.categoryId) select.value = appState.categoryId;
     var routing = env.doc.getElementById('routing');
     if (routing) {
       routing.innerHTML = cat ? '<p class="routing"><strong>' + esc(cat.department) + '</strong><span>' + cat.slaHours + 'h simulated SLA</span></p>' : '';
@@ -2378,7 +2591,7 @@
   function renderCurrent() {
     if (!env.doc) return;
     var route = parsePath();
-    if (activeMap && route.name !== 'check') destroyMap();
+    if (activeMap) destroyMap();
     if (route.name !== 'listen' && isListening()) {
       suppressVoice = true;
       try { voice.stop(); } catch (e) { /* ignore */ }
@@ -2581,7 +2794,9 @@
       location: appState.pin && appState.pin.verified ? { lat: appState.pin.lat, lng: appState.pin.lng } : null,
       locationVerified: !!(appState.pin && appState.pin.verified),
       locationSource: appState.pin && appState.pin.verified ? (appState.pin.source === 'gps' ? 'gps' : 'map') : '',
-      locationLabel: appState.typedLocation
+      locationLabel: appState.pin && appState.pin.label
+        ? appState.pin.label
+        : appState.typedLocation
     });
     appState.submitting = false;
     if (!res.ok) {
@@ -2601,6 +2816,7 @@
     appState.transcript = '';
     appState.english = '';
     appState.categoryId = '';
+    appState.categoryManuallySelected = false;
     appState.urgency = '';
     appState.typedLocation = '';
     appState.pin = null;
@@ -2634,12 +2850,13 @@
     appState.transcript = draft.transcript || '';
     appState.english = draft.english || '';
     appState.categoryId = draft.categoryId || '';
+    appState.categoryManuallySelected = !!draft.categoryManuallySelected;
     appState.categoryStatus = draft.categoryStatus || appState.categoryStatus;
     appState.categoryCandidate = draft.categoryCandidate || null;
     appState.urgency = draft.urgency || '';
     appState.urgencySuggestion = draft.urgencySuggestion || appState.urgencySuggestion;
     appState.typedLocation = draft.typedLocation || '';
-    appState.pin = draft.pin && draft.pin.verified ? draft.pin : null;
+    appState.pin = validPin(draft.pin);
     appState.idempotencyKey = draft.idempotencyKey || '';
     appState.englishNonLatin = containsNonLatin(appState.transcript);
     appState.needsResume = false;
@@ -2654,6 +2871,7 @@
     appState.transcript = '';
     appState.english = '';
     appState.categoryId = '';
+    appState.categoryManuallySelected = false;
     appState.urgency = '';
     appState.typedLocation = '';
     appState.pin = null;
@@ -2701,8 +2919,12 @@
     if (action === 'search') { doSearch(); return; }
     if (action === 'locate') { useMyLocation(); return; }
     if (action === 'pin-remove') {
+      locationLookupId += 1;
       appState.pin = null;
       appState.mapMessage = '';
+      appState.placeResults = [];
+      var removeResults = env.doc.getElementById('placeResults');
+      if (removeResults) removeResults.innerHTML = '';
       if (activeMap && typeof activeMap.clear === 'function') activeMap.clear();
       saveDraftNow();
       paintLocation();
@@ -2711,17 +2933,26 @@
     if (action === 'pin-yes') {
       if (!appState.pin) return;
       var confirmLib = mapLib();
-      appState.pin = confirmLib
-        ? Object.assign({}, confirmLib.pin.confirm(appState.pin), { source: appState.pin.source })
-        : Object.assign({}, appState.pin, { verified: true });
+      var currentPin = appState.pin;
+      var confirmedPin = confirmLib ? confirmLib.pin.confirm(currentPin) : Object.assign({}, currentPin, { verified: true });
+      if (!confirmedPin) {
+        appState.mapMessage = MESSAGES.F16;
+        paintLocation();
+        return;
+      }
+      appState.pin = Object.assign({}, currentPin, confirmedPin);
       saveDraftNow();
       paintLocation();
       announce('Location confirmed.');
       return;
     }
     if (action === 'pin-change') {
+      locationLookupId += 1;
       appState.pin = null;
       appState.mapMessage = '';
+      appState.placeResults = [];
+      var changeResults = env.doc.getElementById('placeResults');
+      if (changeResults) changeResults.innerHTML = '';
       if (activeMap && typeof activeMap.clear === 'function') activeMap.clear();
       saveDraftNow();
       paintLocation();
@@ -2733,8 +2964,7 @@
       var idx = Number(el.getAttribute('data-index'));
       var r = appState.placeResults && appState.placeResults[idx];
       if (!r) return;
-      var lib = mapLib();
-      if (lib) placePinResult(lib.pin.place(appState.pin, r.lat, r.lng));
+      placePinResult(r, 'search');
       return;
     }
     if (action === 'read-ref') {
@@ -2775,13 +3005,22 @@
     }
     if (id === 'english') {
       appState.english = target.value || '';
+      locationLookupId += 1;
+      appState.placeResults = [];
+      var complaintResults = env.doc.getElementById('placeResults');
+      if (complaintResults) complaintResults.innerHTML = '';
+      updateCategoryFromText();
       saveDraftSoon();
-      refreshGate();
+      refreshCategory();
       return;
     }
     if (id === 'typed-location') {
       appState.typedLocation = target.value || '';
       appState.mapMessage = '';
+      locationLookupId += 1;
+      appState.placeResults = [];
+      var typedResults = env.doc.getElementById('placeResults');
+      if (typedResults) typedResults.innerHTML = '';
       saveDraftSoon();
       paintLocation();
       return;
@@ -2795,6 +3034,7 @@
     if (id === 'lang') { setLanguage(target.value); return; }
     if (id === 'category') {
       appState.categoryId = target.value || '';
+      appState.categoryManuallySelected = !!appState.categoryId;
       if (appState.categoryId) appState.categoryStatus = 'ok';
       saveDraftSoon();
       refreshCategory();
@@ -2803,7 +3043,19 @@
     if (id === 'pin-confirm') {
       var lib = mapLib();
       if (!appState.pin) return;
-      appState.pin = target.checked && lib ? lib.pin.confirm(appState.pin) : Object.assign({}, appState.pin, { verified: false });
+      if (target.checked && lib) {
+        var oldPin = appState.pin;
+        var confirmed = lib.pin.confirm(oldPin);
+        if (!confirmed) {
+          target.checked = false;
+          appState.mapMessage = MESSAGES.F16;
+          paintLocation();
+          return;
+        }
+        appState.pin = Object.assign({}, oldPin, confirmed);
+      } else {
+        appState.pin = Object.assign({}, appState.pin, { verified: false });
+      }
       saveDraftNow();
       paintLocation();
       return;

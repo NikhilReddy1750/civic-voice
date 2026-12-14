@@ -7,7 +7,8 @@ number.
 
 **P0 is deliberately local and simulated.** There is no backend, no account, no API key and no
 government integration. Department routing, statuses and SLA values are invented for the
-prototype and labelled as simulated. Nothing is sent anywhere.
+prototype and labelled as simulated. Complaint records stay local; a place-name query may be sent
+to OpenStreetMap Nominatim to center the map.
 
 ## Run it
 
@@ -152,22 +153,29 @@ Everything lives in `localStorage` under the `cv.*` namespace:
 Privacy statement shown in the app:
 
 > Voice typing uses your browser's speech service. CivicVoice does not save audio. Your complaints
-> and profile are stored only in this browser, unencrypted. Clear them in Settings if the device is
-> shared.
+> and profile are stored only in this browser, unencrypted. A place name may be sent to OpenStreetMap
+> Nominatim to center the map. Clear local data in Settings if the device is shared.
 
 ## Map, OpenStreetMap and Nominatim
 
 - Leaflet 1.9.4 is loaded from cdnjs; tiles come from OpenStreetMap.
-- The map is 300px tall and only appears on Check. Nothing is pinned automatically.
-- A pin can only be placed by tapping the map, choosing a Nominatim search result, or pressing
-  **Use my location**. Search runs only when the Search button is pressed, uses
-  `countrycodes=in&limit=5`, and is not an autocomplete.
+- The map is 300px tall and only appears on Check. A single geocoding match places an unverified
+  marker; ambiguous matches are listed for the citizen to choose.
+- A pin can be placed by automatic complaint-location matching, tapping the map, choosing a
+  Nominatim result, or explicitly pressing **Use my location**. Manual search runs only when the
+  Search button is pressed, uses `countrycodes=in&limit=5`, and is not an autocomplete.
 - Coordinates are rounded to 6 decimals. Coordinates are `null` when there is no pin.
 - A typed location is labelled **Unverified text**. A pin is **verified** only after the citizen
   ticks “I confirm this pin is the correct location”, or answers **Yes** to “Is this the right
   place?” after using their device position; moving or removing the pin clears that.
-- Unconfirmed coordinates are never stored — not in the draft and not in a submitted complaint.
-  While a pin is unconfirmed, only typed text can be saved.
+- When Check opens, the map looks up the typed location or the last place phrase in the complaint
+  using OpenStreetMap Nominatim. A unique result adds a draggable, unverified marker; multiple
+  results require an explicit choice. The marker is centered at zoom 16. A pre-existing pin is
+  preserved instead of being replaced by the lookup.
+- Valid pin coordinates and their selected place label are saved in the local draft, including
+  unconfirmed pins. Only a confirmed pin is included as coordinates in a submitted complaint.
+  Dragging or clicking the map updates the draft coordinates immediately; form edits do not clear
+  the pin.
 - **Use my location** asks the browser for a position only after it is tapped. A confirmed device
   position records `location_source: "gps"`; a confirmed map pin records `"map"`.
 - The India check is a bounding box (lat 6.5–37.2, lng 68–97.5) with Sri Lanka excluded. This is
@@ -175,8 +183,9 @@ Privacy statement shown in the app:
   edge of the box can be misclassified. Pins outside the box are rejected with F16.
 - If Leaflet or map tiles fail to load, F10 is shown and the typed location, English draft, urgency
   and submit all keep working. Map errors never throw out of the UI.
-- Nominatim asks clients to identify themselves and avoid heavy use. This app only searches on an
-  explicit click and shows at most five results. For production, use your own geocoding endpoint
+- Nominatim asks clients to identify themselves and avoid heavy use. This app performs one automatic
+  location lookup when Check opens and manual searches on explicit clicks, showing at most five
+  results. Stale responses are ignored. For production, use your own geocoding endpoint
   and comply with the OSM tile usage policy.
 - `file://` can block tile requests or CORS. Serve over `http://localhost` for reliable map and
   speech behaviour.
@@ -251,8 +260,8 @@ monitor, `localStorage`, Leaflet and `fetch`. It covers:
 - disabled submit until valid, then enabled
 - idempotency and 1,000 unique `GRV-YYYY-NNNNNN` references (year rollover included)
 - draft persistence and recovery, blocked storage
-- India bounds, six-decimal rounding, verification clearing, no auto-pin, map failure, geocoding
-  limits and failures, escaping
+- India bounds, six-decimal rounding, pin persistence and dragging, ambiguous geocoding, map
+  failures, stale-result handling and escaping
 - success copy exactly once, complaint detail, no seeds
 - all three JavaScript files pass `node --check`
 

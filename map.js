@@ -1,5 +1,4 @@
-/* CivicVoice map module — Leaflet + OpenStreetMap + Nominatim.
-   Pins are placed only by the citizen. Nothing is auto-dropped. */
+/* CivicVoice map module — Leaflet + OpenStreetMap + Nominatim. */
 (function (global) {
   'use strict';
 
@@ -102,8 +101,11 @@
       }
 
       function setMarker(lat, lng) {
+        var latitude = round6(lat);
+        var longitude = round6(lng);
+        if (!insideIndia(latitude, longitude)) return false;
         if (!marker) {
-          marker = L.marker([lat, lng], { draggable: true, icon: pinIcon(), keyboard: false }).addTo(map);
+          marker = L.marker([latitude, longitude], { draggable: true, icon: pinIcon(), keyboard: false }).addTo(map);
           marker.on('dragend', function () {
             var ll = marker.getLatLng();
             if (!insideIndia(ll.lat, ll.lng)) {
@@ -111,13 +113,16 @@
               if (typeof opts.onPin === 'function') opts.onPin(ll.lat, ll.lng);
               return;
             }
-            marker.__last = [ll.lat, ll.lng];
-            if (typeof opts.onPin === 'function') opts.onPin(ll.lat, ll.lng);
+            var snapped = [round6(ll.lat), round6(ll.lng)];
+            marker.setLatLng(snapped);
+            marker.__last = snapped;
+            if (typeof opts.onPin === 'function') opts.onPin(snapped[0], snapped[1]);
           });
         } else {
-          marker.setLatLng([lat, lng]);
+          marker.setLatLng([latitude, longitude]);
         }
-        marker.__last = [lat, lng];
+        marker.__last = [latitude, longitude];
+        return true;
       }
 
       map.on('click', function (e) {
@@ -127,20 +132,26 @@
           if (typeof opts.onPin === 'function') opts.onPin(lat, lng);
           return;
         }
-        setMarker(lat, lng);
-        if (typeof opts.onPin === 'function') opts.onPin(lat, lng);
+        if (!setMarker(lat, lng)) return;
+        if (typeof opts.onPin === 'function') opts.onPin(round6(lat), round6(lng));
       });
 
       if (isFinite(opts.lat) && isFinite(opts.lng) && insideIndia(opts.lat, opts.lng)) {
         setMarker(Number(opts.lat), Number(opts.lng));
-        map.setView([Number(opts.lat), Number(opts.lng)], 13);
+        map.setView([Number(opts.lat), Number(opts.lng)], 16);
       }
 
       var instance = {
         show: function (lat, lng) {
-          if (!isFinite(lat) || !isFinite(lng)) return;
-          setMarker(Number(lat), Number(lng));
-          try { map.setView([Number(lat), Number(lng)], 13); } catch (e) { /* ignore */ }
+          var latitude = round6(lat);
+          var longitude = round6(lng);
+          if (!setMarker(latitude, longitude)) return false;
+          try { map.setView([latitude, longitude], 16); } catch (e) { /* ignore */ }
+          return true;
+        },
+        focus: function (lat, lng) {
+          if (!isFinite(lat) || !isFinite(lng) || !insideIndia(lat, lng)) return;
+          try { map.setView([Number(lat), Number(lng)], 16); } catch (e) { /* ignore */ }
         },
         clear: function () {
           if (marker) {
@@ -194,12 +205,15 @@
         if (!Array.isArray(list) || !list.length) return resultsEmpty;
         var mapped = list
           .filter(function (item) {
-            return item && insideIndia(Number(item.lat), Number(item.lon));
+            if (!item || item.lat == null || item.lon == null || item.lat === '' || item.lon === '') return false;
+            var lat = Number(item.lat);
+            var lng = Number(item.lon);
+            return isFinite(lat) && isFinite(lng) && insideIndia(lat, lng);
           })
           .slice(0, 5)
           .map(function (item) {
             return {
-              name: String(item.display_name || ''),
+              name: String(item.display_name || item.name || ''),
               lat: round6(Number(item.lat)),
               lng: round6(Number(item.lon))
             };
